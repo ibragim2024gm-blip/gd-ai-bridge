@@ -2,6 +2,7 @@
 // Wire format shared with gd_ai.py. All values are little-endian.
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace gdai {
@@ -9,7 +10,7 @@ namespace gdai {
     constexpr std::uint8_t VERSION = 0xA1;
     constexpr std::size_t REPLY_SIZE = 7;  // u8 version, u8 jump, u8 ticks, f32 speed
 
-    enum class Msg : std::uint8_t { State = 1, Death = 2, Complete = 3 };
+    enum class Msg : std::uint8_t { State = 1, Death = 2, Complete = 3, Level = 4 };
 
     struct PlayerState {
         std::uint32_t attempt, tick;
@@ -63,6 +64,17 @@ namespace gdai {
                 put(o.left); put(o.bottom); put(o.width); put(o.height);
                 put(o.type); put(o.id);
             }
+            finish();
+        }
+
+        // which level is open, and whether it was started with the AI button
+        void level(bool pathfind, std::int32_t id, std::uint32_t hash, std::string const& name) {
+            begin(Msg::Level);
+            put(static_cast<std::uint8_t>(pathfind ? 1 : 0));
+            put(id); put(hash);
+            auto length = static_cast<std::uint16_t>(name.size() > 200 ? 200 : name.size());
+            put(length);
+            for (std::uint16_t i = 0; i < length; i++) put(name[i]);
             finish();
         }
 

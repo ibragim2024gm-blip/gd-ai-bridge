@@ -1,9 +1,13 @@
 #include <Geode/Geode.hpp>
+#include <Geode/modify/EditLevelLayer.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/LevelInfoLayer.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 
 #include <algorithm>
+#include <functional>
+#include <string>
 #include <vector>
 
 #include "net.hpp"
@@ -28,6 +32,7 @@ namespace {
         bool injecting = false;  // true while we call handleButton ourselves
         bool driving = false;    // AI controls the current attempt
         bool ended = false;      // death / completion already reported
+        bool pathRequested = false;  // level was started with the AI button
     } g;
 
     void applySpeed(float speed) {
@@ -182,6 +187,37 @@ namespace {
             disconnect(PlayLayer::get());
         }
     }
+
+    void sendLevel(PlayLayer* play) {
+        auto level = play->m_level;
+        if (!g.server.connected() || !level) return;
+        std::string name = level->m_levelName;
+        std::string data = level->m_levelString;
+        g.packet.level(
+            g.pathRequested,
+            static_cast<std::int32_t>(level->m_levelID.value()),
+            static_cast<std::uint32_t>(std::hash<std::string>{}(data)),
+            name
+        );
+        if (!g.server.send(g.packet.bytes.data(), g.packet.bytes.size())) disconnect(play);
+    }
+
+    // the "AI Path" button on level pages
+    void addAIButton(CCNode* page, CCPoint position, SEL_MenuHandler callback) {
+        auto sprite = ButtonSprite::create("AI Path");
+        sprite->setScale(0.65f);
+        auto button = CCMenuItemSpriteExtra::create(sprite, page, callback);
+        button->setPosition(position);
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        menu->addChild(button);
+        page->addChild(menu, 10);
+    }
+
+    void requestPath() {
+        g.pathRequested = true;
+        Notification::create("AI path search (gd_ai.py must be running)", NotificationIcon::Info)->show();
+    }
 }
 
 class $modify(AIGameLayer, GJBaseGameLayer) {
@@ -215,6 +251,7 @@ class $modify(AIPlayLayer, PlayLayer) {
         if (g.server.poll()) {
             log::info("AI connected");
             Notification::create("AI connected", NotificationIcon::Success)->show();
+            sendLevel(this);
         }
     }
 
@@ -229,6 +266,7 @@ class $modify(AIPlayLayer, PlayLayer) {
         g.ended = false;
         g.cacheValid = false;
         setJump(this, false);
+        sendLevel(this);
     }
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
@@ -262,7 +300,45 @@ class $modify(AIPlayLayer, PlayLayer) {
         if (g.server.connected()) disconnect(this);
         g.objects.clear();
         g.cacheValid = false;
+        g.pathRequested = false;
         PlayLayer::onQuit();
+    }
+};
+
+// online and saved levels
+class $modify(AILevelInfoLayer, LevelInfoLayer) {
+    bool init(GJGameLevel* level, bool challenge) {
+        if (!LevelInfoLayer::init(level, challenge)) return false;
+        g.pathRequested = false;
+        auto size = CCDirector::sharedDirector()->getWinSize();
+        addAIButton(this, {size.width / 2 + 105.f, size.height / 2 + 55.f},
+            menu_selector(AILevelInfoLayer::onAIPath));
+        return true;
+    }
+
+    void onAIPath(CCObject* sender) {
+        if (!m_level || std::string(m_level->m_levelString).empty()) {
+            Notification::create("Wait for the level to download", NotificationIcon::Warning)->show();
+            return;
+        }
+        requestPath();
+        this->onPlay(sender);
+    }
+};
+
+// your own created levels
+class $modify(AIEditLevelLayer, EditLevelLayer) {
+    bool init(GJGameLevel* level) {
+        if (!EditLevelLayer::init(level)) return false;
+        g.pathRequested = false;
+        auto size = CCDirector::sharedDirector()->getWinSize();
+        addAIButton(this, {60.f, size.height / 2}, menu_selector(AIEditLevelLayer::onAIPath));
+        return true;
+    }
+
+    void onAIPath(CCObject* sender) {
+        requestPath();
+        this->onPlay(sender);
     }
 };
 
