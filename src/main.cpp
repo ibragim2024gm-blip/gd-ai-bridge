@@ -17,8 +17,8 @@
 
 using namespace geode::prelude;
 
-// Full-screen loading screen, shown while the script searches for a path.
-// It sits above everything and swallows touches, except for its own Cancel button.
+// Small progress panel in the bottom-left corner, shown while the script searches for a path.
+// The level keeps playing (fast) behind it; the panel never takes touches or keys.
 class AIOverlay : public CCLayerColor {
 public:
     enum class Mode { Waiting, Search, Done, Failed };
@@ -39,16 +39,16 @@ public:
         m_mode = mode;
         m_percent = percent;
 
-        float fraction = std::clamp(percent, 0.f, 100.f) / 100.f;
-        m_fill->setContentSize({m_barWidth * fraction, BAR_HEIGHT});
+        float shownPercent = std::clamp(percent, 0.f, 100.f);
+        m_fill->setContentSize({BAR_WIDTH * shownPercent / 100.f, BAR_HEIGHT});
         m_fill->setColor(mode == Mode::Failed ? ccColor3B{235, 90, 90} : ccColor3B{90, 220, 120});
 
         char text[32];
-        std::snprintf(text, sizeof(text), "%.0f%%", std::clamp(percent, 0.f, 100.f));
+        std::snprintf(text, sizeof(text), "%.0f%%", shownPercent);
         switch (mode) {
             case Mode::Waiting:
                 m_title->setString("Waiting for the bot...");
-                m_detail->setString("Start gd_bot.py on this PC");
+                m_detail->setString("Start gd_bot.py");
                 break;
             case Mode::Search:
                 m_title->setString("Calculating route...");
@@ -60,68 +60,47 @@ public:
                 break;
             case Mode::Failed:
                 m_title->setString("No route found");
-                m_detail->setString("Restart gd_bot.py with --ticks 2");
+                m_detail->setString("Restart bot with --ticks 2");
                 break;
         }
-        m_cancel->setVisible(mode != Mode::Done);
-    }
-
-    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
-        if (m_cancel->isVisible()) {
-            auto point = this->convertToNodeSpace(touch->getLocation());
-            if (m_cancel->boundingBox().containsPoint(point)) {
-                if (auto play = PlayLayer::get()) play->onQuit();
-            }
-        }
-        return true;  // nothing behind the screen should react
-    }
-
-    void registerWithTouchDispatcher() override {
-        CCDirector::sharedDirector()->getTouchDispatcher()->addTargetedDelegate(this, -9999, true);
     }
 
 private:
-    static constexpr float BAR_HEIGHT = 18.f;
+    static constexpr float PANEL_WIDTH = 190.f;
+    static constexpr float PANEL_HEIGHT = 50.f;
+    static constexpr float BAR_WIDTH = 170.f;
+    static constexpr float BAR_HEIGHT = 8.f;
 
     CCLayerColor* m_fill = nullptr;
     CCLabelBMFont* m_title = nullptr;
     CCLabelBMFont* m_detail = nullptr;
-    ButtonSprite* m_cancel = nullptr;
-    float m_barWidth = 0.f;
     float m_percent = 0.f;
     Mode m_mode = Mode::Waiting;
     bool m_shown = false;
 
     bool setup() {
-        auto size = CCDirector::sharedDirector()->getWinSize();
-        if (!CCLayerColor::initWithColor({14, 16, 26, 255}, size.width, size.height)) return false;
+        if (!CCLayerColor::initWithColor({10, 12, 20, 190}, PANEL_WIDTH, PANEL_HEIGHT)) return false;
         this->setID("gdai-overlay"_spr);
-        this->setTouchEnabled(true);
+        this->setPosition({8.f, 8.f});  // layers position by their bottom-left corner
 
         m_title = CCLabelBMFont::create("", "bigFont.fnt");
-        m_title->setScale(0.9f);
-        m_title->setPosition({size.width / 2, size.height / 2 + 45.f});
+        m_title->setScale(0.4f);
+        m_title->setAnchorPoint({0.f, 0.5f});
+        m_title->setPosition({10.f, 38.f});
         this->addChild(m_title, 2);
 
-        m_barWidth = std::min(300.f, size.width - 80.f);
-        float left = (size.width - m_barWidth) / 2;
-        float bottom = size.height / 2 - BAR_HEIGHT / 2;
-        auto track = CCLayerColor::create({52, 56, 72, 255}, m_barWidth, BAR_HEIGHT);
-        track->setPosition({left, bottom});
+        auto track = CCLayerColor::create({52, 56, 72, 255}, BAR_WIDTH, BAR_HEIGHT);
+        track->setPosition({10.f, 20.f});
         this->addChild(track, 1);
         m_fill = CCLayerColor::create({90, 220, 120, 255}, 1.f, BAR_HEIGHT);
-        m_fill->setPosition({left, bottom});
+        m_fill->setPosition({10.f, 20.f});
         this->addChild(m_fill, 2);
 
         m_detail = CCLabelBMFont::create("", "goldFont.fnt");
-        m_detail->setScale(0.7f);
-        m_detail->setPosition({size.width / 2, size.height / 2 - 35.f});
+        m_detail->setScale(0.4f);
+        m_detail->setAnchorPoint({0.f, 0.5f});
+        m_detail->setPosition({10.f, 9.f});
         this->addChild(m_detail, 2);
-
-        m_cancel = ButtonSprite::create("Cancel");
-        m_cancel->setScale(0.7f);
-        m_cancel->setPosition({size.width / 2, size.height / 2 - 95.f});
-        this->addChild(m_cancel, 2);
 
         show(Mode::Waiting, 0.f);
         return true;
