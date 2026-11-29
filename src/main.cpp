@@ -1,0 +1,303 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/EndLevelLayer.hpp>
+#include <Geode/modify/GJBaseGameLayer.hpp>
+#include <Geode/modify/GJGameLevel.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+
+#include <algorithm>
+#include <vector>
+
+#include "net.hpp"
+#include "protocol.hpp"
+
+using namespace geode::prelude;
+
+namespace {
+    constexpr int REPLY_TIMEOUT_MS = 3000;
+    constexpr std::size_t MAX_OBJECTS = 600;
+
+    struct Bridge {
+        gdai::Server server;
+        gdai::Packet packet;
+        std::vector<GameObject*> objects;  // gameplay objects of the current level
+        std::vector<gdai::ObjectState> visible;
+        std::uint32_t attempt = 0;
+        std::uint32_t nextTick = 0;
+        float appliedSpeed = 1.f;
+        bool cacheValid = false;
+        bool held = false;       // is the AI holding jump
+        bool injecting = false;  // true while we call handleButton ourselves
+        bool driving = false;    // AI controls the current attempt
+        bool ended = false;      // death / completion already reported
+        bool aiTouched = false;  // don't save progress for this attempt
+    } g;
+
+    void applySpeed(float speed) {
+        if (speed == g.appliedSpeed) return;
+        CCDirector::sharedDirector()->getScheduler()->setTimeScale(speed);
+        g.appliedSpeed = speed;
+    }
+
+    void setJump(GJBaseGameLayer* layer, bool down) {
+        if (down == g.held) return;
+        g.held = down;
+        g.injecting = true;
+        layer->handleButton(down, static_cast<int>(PlayerButton::Jump), true);
+        g.injecting = false;
+    }
+
+    void disconnect(GJBaseGameLayer* layer) {
+        g.driving = false;
+        g.server.drop();
+        if (layer) setJump(layer, false);
+        applySpeed(1.f);
+        log::info("AI disconnected");
+    }
+
+    bool isRelevant(PlayLayer* play, GameObject* object) {
+        if (!object || object == play->m_anticheatSpike) return false;
+        switch (object->m_objectType) {
+            case GameObjectType::Decoration:
+            case GameObjectType::SecretCoin:
+            case GameObjectType::UserCoin:
+            case GameObjectType::Collectible:
+            case GameObjectType::EnterEffectObject:
+            case GameObjectType::CollisionObject:
+                return false;
+            case GameObjectType::Modifier: {
+                // triggers are modifiers too; only keep the speed portals
+                int id = object->m_objectID;
+                return id == 200 || id == 201 || id == 202 || id == 203 || id == 1334;
+            }
+            default:
+                return true;
+        }
+    }
+
+    void rebuildCache(PlayLayer* play) {
+        g.objects.clear();
+        for (auto object : CCArrayExt<GameObject*>(play->m_objects)) {
+            if (isRelevant(play, object)) g.objects.push_back(object);
+        }
+        g.cacheValid = true;
+    }
+
+    void collectVisible(float px, float py) {
+        g.visible.clear();
+        for (auto object : g.objects) {
+            // cheap distance check before asking for the hitbox
+            float dx = object->getPositionX() - px;
+            if (dx < -600.f || dx > 1000.f) continue;
+            if (object->m_isGroupDisabled || object->m_isNoTouch) continue;
+
+            auto const& rect = object->getObjectRect();
+            float left = rect.origin.x - px;
+            float bottom = rect.origin.y - py;
+            float width = rect.size.width;
+            float height = rect.size.height;
+            if (left > 750.f || left + width < -150.f) continue;
+            if (bottom > 400.f || bottom + height < -400.f) continue;
+
+            g.visible.push_back({
+                left, bottom, width, height,
+                static_cast<std::uint16_t>(object->m_objectType),
+                static_cast<std::uint16_t>(object->m_objectID)
+            });
+        }
+        if (g.visible.size() > MAX_OBJECTS) {
+            // keep the closest ones
+            std::sort(g.visible.begin(), g.visible.end(), [](auto const& a, auto const& b) {
+                return std::abs(a.left) < std::abs(b.left);
+            });
+            g.visible.resize(MAX_OBJECTS);
+        }
+    }
+
+    std::uint8_t modeOf(PlayerObject* p) {
+        if (p->m_isShip) return 1;
+        if (p->m_isBall) return 2;
+        if (p->m_isBird) return 3;
+        if (p->m_isDart) return 4;
+        if (p->m_isRobot) return 5;
+        if (p->m_isSpider) return 6;
+        if (p->m_isSwing) return 7;
+        return 0;  // cube
+    }
+
+    // One AI decision: send the state, wait for the answer, press or release.
+    // The game waits for the reply, so timing is identical no matter how fast the PC is.
+    void step(PlayLayer* play) {
+        auto player = play->m_player1;
+        if (!g.server.connected() || !player) return;
+        if (g.ended || play->m_hasCompletedLevel || player->m_isDead) return;
+
+        std::uint32_t tick = play->m_gameState.m_currentProgress;
+        if (tick < g.nextTick) return;
+
+        if (!g.cacheValid) rebuildCache(play);
+        auto pos = player->getPosition();
+        collectVisible(pos.x, pos.y);
+
+        bool dual = play->m_gameState.m_isDualMode && play->m_player2;
+
+        gdai::PlayerState s{};
+        s.attempt = g.attempt;
+        s.tick = tick;
+        s.x = pos.x;
+        s.y = pos.y;
+        s.yVel = static_cast<float>(player->m_yVelocity);
+        s.percent = play->getCurrentPercent();
+        s.levelLength = play->m_levelLength;
+        s.speed = player->m_playerSpeed;
+        s.size = player->m_vehicleSize;
+        s.mode = modeOf(player);
+        s.flags = static_cast<std::uint8_t>(
+            (player->m_isUpsideDown ? 1 : 0) |
+            (player->m_isOnGround ? 2 : 0) |
+            (player->m_isGoingLeft ? 4 : 0) |
+            (dual ? 8 : 0) |
+            (play->m_isPlatformer ? 16 : 0) |
+            (g.held ? 32 : 0)
+        );
+        s.p2y = dual ? play->m_player2->getPositionY() - pos.y : 0.f;
+        g.packet.state(s, g.visible);
+
+        std::uint8_t raw[gdai::REPLY_SIZE];
+        gdai::Reply reply{};
+        if (!g.server.send(g.packet.bytes.data(), g.packet.bytes.size()) ||
+            !g.server.receive(raw, sizeof(raw), REPLY_TIMEOUT_MS) ||
+            !gdai::parseReply(raw, reply)) {
+            disconnect(play);
+            return;
+        }
+
+        g.nextTick = tick + std::clamp<int>(reply.ticks, 1, 60);
+        applySpeed(std::clamp(reply.speed, 0.1f, 10.f));
+        g.driving = true;
+        g.aiTouched = true;
+        setJump(play, reply.jump);
+    }
+
+    void report(gdai::Msg type, std::uint32_t attempt, float x, float percent) {
+        if (!g.server.connected()) return;
+        g.packet.end(type, attempt, x, percent);
+        if (!g.server.send(g.packet.bytes.data(), g.packet.bytes.size())) {
+            disconnect(PlayLayer::get());
+        }
+    }
+}
+
+class $modify(AIGameLayer, GJBaseGameLayer) {
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        if (isHalfTick) return;
+        auto play = PlayLayer::get();
+        if (play && static_cast<GJBaseGameLayer*>(play) == this) step(play);
+    }
+
+    void handleButton(bool down, int button, bool isPlayer1) {
+        // ignore your own jump clicks while the AI is playing, so they don't fight
+        bool jump = button == static_cast<int>(PlayerButton::Jump);
+        if (jump && g.driving && !g.injecting && g.server.connected()) return;
+        GJBaseGameLayer::handleButton(down, button, isPlayer1);
+    }
+};
+
+class $modify(AIPlayLayer, PlayLayer) {
+    struct Fields {
+        ~Fields() {
+            g.driving = false;
+            g.cacheValid = false;
+            applySpeed(1.f);
+        }
+    };
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        m_fields.self();  // creates Fields so its destructor runs when the level closes
+        if (g.server.poll()) {
+            log::info("AI connected");
+            Notification::create("AI connected", NotificationIcon::Success)->show();
+        }
+    }
+
+    void resetLevel() {
+        g.driving = false;
+        PlayLayer::resetLevel();
+        if (!g.server.listening() && !g.server.listen(gdai::PORT)) {
+            log::error("Could not open port {}", gdai::PORT);
+        }
+        g.attempt++;
+        g.nextTick = 0;
+        g.ended = false;
+        g.aiTouched = false;
+        g.cacheValid = false;
+        setJump(this, false);
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        auto attempt = g.attempt;
+        float x = m_player1 ? m_player1->getPositionX() : 0.f;
+        float percent = this->getCurrentPercent();
+
+        PlayLayer::destroyPlayer(player, object);
+
+        if (object == m_anticheatSpike) return;
+        bool resetInstantly = g.attempt != attempt;  // instant-respawn mods
+        bool dead = resetInstantly || (player && player->m_isDead);
+        if (!dead || (!resetInstantly && g.ended)) return;
+        if (!resetInstantly) {
+            g.ended = true;
+            g.driving = false;
+        }
+        report(gdai::Msg::Death, attempt, x, percent);
+    }
+
+    void levelComplete() {
+        bool wasTestMode = m_isTestMode;
+        if (g.aiTouched) m_isTestMode = true;  // don't count AI completions
+        PlayLayer::levelComplete();
+        m_isTestMode = wasTestMode;
+
+        if (g.ended) return;
+        g.ended = true;
+        g.driving = false;
+        report(gdai::Msg::Complete, g.attempt, m_player1 ? m_player1->getPositionX() : 0.f, 100.f);
+    }
+
+    void showNewBest(bool newReward, int orbs, int diamonds, bool demonKey, bool noRetry, bool noTitle) {
+        if (g.aiTouched) return;
+        PlayLayer::showNewBest(newReward, orbs, diamonds, demonKey, noRetry, noTitle);
+    }
+
+    void onQuit() {
+        if (g.server.connected()) disconnect(this);
+        g.objects.clear();
+        g.cacheValid = false;
+        PlayLayer::onQuit();
+    }
+};
+
+class $modify(GJGameLevel) {
+    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
+        if (g.aiTouched && PlayLayer::get()) return;
+        GJGameLevel::savePercentage(percent, isPracticeMode, clicks, attempts, isChkValid);
+    }
+};
+
+// after the AI beats the level, press replay so training continues
+class $modify(AIEndLevelLayer, EndLevelLayer) {
+    void showLayer(bool instant) {
+        EndLevelLayer::showLayer(instant);
+        if (!g.server.connected()) return;
+        this->runAction(CCSequence::create(
+            CCDelayTime::create(2.f),
+            CCCallFunc::create(this, callfunc_selector(AIEndLevelLayer::autoReplay)),
+            nullptr
+        ));
+    }
+
+    void autoReplay() {
+        this->onReplay(nullptr);
+    }
+};

@@ -1,0 +1,11 @@
+{
+    "geode": "5.11.2",
+    "gd": {
+        "win": "2.2081"
+    },
+    "id": "ibra.gd_ai_bridge",
+    "name": "GD AI Bridge",
+    "version": "v1.0.0",
+    "developer": "Ibra",
+    "description": "Sends game data to a local Python AI and lets it press jump."
+}
