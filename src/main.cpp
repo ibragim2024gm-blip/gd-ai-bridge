@@ -289,7 +289,7 @@ namespace {
             applySpeed(1.f);
             return;
         }
-        applySpeed(std::clamp(reply.speed, 0.1f, 10.f));
+        applySpeed(std::clamp(reply.speed, 0.1f, 20.f));
         g.driving = true;
         setJump(play, reply.jump);
     }
