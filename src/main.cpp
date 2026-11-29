@@ -6,6 +6,8 @@
 #include <Geode/modify/PlayLayer.hpp>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <functional>
 #include <string>
 #include <vector>
@@ -14,6 +16,117 @@
 #include "protocol.hpp"
 
 using namespace geode::prelude;
+
+// Full-screen loading screen, shown while the script searches for a path.
+// It sits above everything and swallows touches, except for its own Cancel button.
+class AIOverlay : public CCLayerColor {
+public:
+    enum class Mode { Waiting, Search, Done, Failed };
+
+    static AIOverlay* create() {
+        auto ret = new AIOverlay();
+        if (ret && ret->setup()) {
+            ret->autorelease();
+            return ret;
+        }
+        CC_SAFE_DELETE(ret);
+        return nullptr;
+    }
+
+    void show(Mode mode, float percent) {
+        if (m_shown && mode == m_mode && std::abs(percent - m_percent) < 0.05f) return;
+        m_shown = true;
+        m_mode = mode;
+        m_percent = percent;
+
+        float fraction = std::clamp(percent, 0.f, 100.f) / 100.f;
+        m_fill->setContentSize({m_barWidth * fraction, BAR_HEIGHT});
+        m_fill->setColor(mode == Mode::Failed ? ccColor3B{235, 90, 90} : ccColor3B{90, 220, 120});
+
+        char text[32];
+        std::snprintf(text, sizeof(text), "%.0f%%", std::clamp(percent, 0.f, 100.f));
+        switch (mode) {
+            case Mode::Waiting:
+                m_title->setString("Waiting for the bot...");
+                m_detail->setString("Start gd_bot.py on this PC");
+                break;
+            case Mode::Search:
+                m_title->setString("Calculating route...");
+                m_detail->setString(text);
+                break;
+            case Mode::Done:
+                m_title->setString("Done!");
+                m_detail->setString("Starting the level");
+                break;
+            case Mode::Failed:
+                m_title->setString("No route found");
+                m_detail->setString("Restart gd_bot.py with --ticks 2");
+                break;
+        }
+        m_cancel->setVisible(mode != Mode::Done);
+    }
+
+    bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
+        if (m_cancel->isVisible()) {
+            auto point = this->convertToNodeSpace(touch->getLocation());
+            if (m_cancel->boundingBox().containsPoint(point)) {
+                if (auto play = PlayLayer::get()) play->onQuit();
+            }
+        }
+        return true;  // nothing behind the screen should react
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCDirector::sharedDirector()->getTouchDispatcher()->addTargetedDelegate(this, -9999, true);
+    }
+
+private:
+    static constexpr float BAR_HEIGHT = 18.f;
+
+    CCLayerColor* m_fill = nullptr;
+    CCLabelBMFont* m_title = nullptr;
+    CCLabelBMFont* m_detail = nullptr;
+    ButtonSprite* m_cancel = nullptr;
+    float m_barWidth = 0.f;
+    float m_percent = 0.f;
+    Mode m_mode = Mode::Waiting;
+    bool m_shown = false;
+
+    bool setup() {
+        auto size = CCDirector::sharedDirector()->getWinSize();
+        if (!CCLayerColor::initWithColor({14, 16, 26, 255}, size.width, size.height)) return false;
+        this->setID("gdai-overlay"_spr);
+        this->setTouchEnabled(true);
+
+        m_title = CCLabelBMFont::create("", "bigFont.fnt");
+        m_title->setScale(0.9f);
+        m_title->setPosition({size.width / 2, size.height / 2 + 45.f});
+        this->addChild(m_title, 2);
+
+        m_barWidth = std::min(300.f, size.width - 80.f);
+        float left = (size.width - m_barWidth) / 2;
+        float bottom = size.height / 2 - BAR_HEIGHT / 2;
+        auto track = CCLayerColor::create({52, 56, 72, 255}, m_barWidth, BAR_HEIGHT);
+        track->setPosition({left, bottom});
+        this->addChild(track, 1);
+        m_fill = CCLayerColor::create({90, 220, 120, 255}, 1.f, BAR_HEIGHT);
+        m_fill->setPosition({left, bottom});
+        this->addChild(m_fill, 2);
+
+        m_detail = CCLabelBMFont::create("", "goldFont.fnt");
+        m_detail->setScale(0.7f);
+        m_detail->setPosition({size.width / 2, size.height / 2 - 35.f});
+        this->addChild(m_detail, 2);
+
+        m_cancel = ButtonSprite::create("Cancel");
+        m_cancel->setScale(0.7f);
+        m_cancel->setPosition({size.width / 2, size.height / 2 - 95.f});
+        this->addChild(m_cancel, 2);
+
+        show(Mode::Waiting, 0.f);
+        return true;
+    }
+};
 
 namespace {
     constexpr int REPLY_TIMEOUT_MS = 3000;
@@ -33,6 +146,12 @@ namespace {
         bool driving = false;    // AI controls the current attempt
         bool ended = false;      // death / completion already reported
         bool pathRequested = false;  // level was started with the AI button
+        gdai::Phase phase = gdai::Phase::Normal;  // what the script said last
+        float progress = 0.f;        // search progress in percent
+        bool replied = false;        // the script answered since it connected
+        bool idle = false;           // the script left this attempt to the player
+        bool searchDone = false;     // the search found a path, restart is coming
+        bool overlayUp = false;      // loading screen may be on screen
     } g;
 
     void applySpeed(float speed) {
@@ -51,6 +170,10 @@ namespace {
 
     void disconnect(GJBaseGameLayer* layer) {
         g.driving = false;
+        g.phase = gdai::Phase::Normal;
+        g.replied = false;
+        g.idle = false;
+        g.searchDone = false;
         g.server.drop();
         if (layer) setJump(layer, false);
         applySpeed(1.f);
@@ -131,7 +254,7 @@ namespace {
     // The game waits for the reply, so timing is identical no matter how fast the PC is.
     void aiStep(PlayLayer* play) {
         auto player = play->m_player1;
-        if (!g.server.connected() || !player) return;
+        if (!g.server.connected() || !player || g.idle) return;
         if (g.ended || play->m_hasCompletedLevel || player->m_isDead) return;
 
         std::uint32_t tick = play->m_gameState.m_currentProgress;
@@ -174,7 +297,19 @@ namespace {
             return;
         }
 
+        g.replied = true;
+        g.phase = reply.phase;
+        g.progress = reply.progress;
         g.nextTick = tick + std::clamp<int>(reply.ticks, 1, 60);
+
+        if (reply.phase == gdai::Phase::Idle || reply.phase == gdai::Phase::Failed) {
+            // hands off until the next attempt (the player plays, or the loading screen explains)
+            g.idle = true;
+            g.driving = false;
+            setJump(play, false);
+            applySpeed(1.f);
+            return;
+        }
         applySpeed(std::clamp(reply.speed, 0.1f, 10.f));
         g.driving = true;
         setJump(play, reply.jump);
@@ -216,7 +351,49 @@ namespace {
 
     void requestPath() {
         g.pathRequested = true;
-        Notification::create("AI path search (gd_ai.py must be running)", NotificationIcon::Info)->show();
+        g.phase = gdai::Phase::Normal;
+        g.replied = false;
+        g.searchDone = false;
+    }
+
+    // ---- loading screen
+    AIOverlay* findOverlay(CCNode* parent) {
+        return parent ? static_cast<AIOverlay*>(parent->getChildByID("gdai-overlay"_spr)) : nullptr;
+    }
+
+    void showOverlay(PlayLayer* play, AIOverlay::Mode mode, float percent) {
+        auto parent = play->getParent();
+        if (!parent) return;
+        auto overlay = findOverlay(parent);
+        if (!overlay) {
+            overlay = AIOverlay::create();
+            if (!overlay) return;
+            parent->addChild(overlay, 9999);
+        }
+        overlay->show(mode, percent);
+        g.overlayUp = true;
+    }
+
+    void hideOverlay(PlayLayer* play) {
+        g.overlayUp = false;
+        if (!play) return;
+        if (auto overlay = findOverlay(play->getParent())) overlay->removeFromParentAndCleanup(true);
+    }
+
+    // decides every frame whether the loading screen should be up, and what it says
+    void refreshOverlay(PlayLayer* play) {
+        if (!g.pathRequested) {
+            if (g.overlayUp) hideOverlay(play);
+            return;
+        }
+        if (g.searchDone) return showOverlay(play, AIOverlay::Mode::Done, 100.f);
+        if (!g.server.connected()) return showOverlay(play, AIOverlay::Mode::Waiting, 0.f);
+        if (!g.replied) return showOverlay(play, AIOverlay::Mode::Search, 0.f);
+        switch (g.phase) {
+            case gdai::Phase::Search: return showOverlay(play, AIOverlay::Mode::Search, g.progress);
+            case gdai::Phase::Failed: return showOverlay(play, AIOverlay::Mode::Failed, g.progress);
+            default: if (g.overlayUp) hideOverlay(play);
+        }
     }
 }
 
@@ -241,6 +418,10 @@ class $modify(AIPlayLayer, PlayLayer) {
         ~Fields() {
             g.driving = false;
             g.cacheValid = false;
+            g.phase = gdai::Phase::Normal;
+            g.idle = false;
+            g.searchDone = false;
+            g.overlayUp = false;
             applySpeed(1.f);
         }
     };
@@ -250,13 +431,21 @@ class $modify(AIPlayLayer, PlayLayer) {
         m_fields.self();  // creates Fields so its destructor runs when the level closes
         if (g.server.poll()) {
             log::info("AI connected");
-            Notification::create("AI connected", NotificationIcon::Success)->show();
+            g.replied = false;
             sendLevel(this);
+            if (g.pathRequested) {
+                // start the attempt over, so the script sees it from the first tick
+                this->resetLevel();
+            } else {
+                Notification::create("AI connected", NotificationIcon::Success)->show();
+            }
         }
+        refreshOverlay(this);
     }
 
     void resetLevel() {
         g.driving = false;
+        g.idle = false;
         PlayLayer::resetLevel();
         if (!g.server.listening() && !g.server.listen(gdai::PORT)) {
             log::error("Could not open port {}", gdai::PORT);
@@ -288,6 +477,12 @@ class $modify(AIPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
+        // finishing the level while searching means the path is found. Back to normal speed so
+        // "Done!" stays readable (the delay below runs on game time).
+        if (!g.ended && g.pathRequested && g.phase == gdai::Phase::Search) {
+            g.searchDone = true;
+            applySpeed(1.f);
+        }
         PlayLayer::levelComplete();
 
         if (g.ended) return;
@@ -301,6 +496,9 @@ class $modify(AIPlayLayer, PlayLayer) {
         g.objects.clear();
         g.cacheValid = false;
         g.pathRequested = false;
+        g.searchDone = false;
+        g.phase = gdai::Phase::Normal;
+        hideOverlay(this);
         PlayLayer::onQuit();
     }
 };
@@ -342,19 +540,28 @@ class $modify(AIEditLevelLayer, EditLevelLayer) {
     }
 };
 
-// after the AI beats the level, press replay so training continues
+// after the AI beats the level, press replay so training continues; after a path search,
+// press replay once "Done!" has been seen so the bot plays the path
 class $modify(AIEndLevelLayer, EndLevelLayer) {
     void showLayer(bool instant) {
         EndLevelLayer::showLayer(instant);
         if (!g.server.connected()) return;
+        // a finished path is shown normally, and in hands-off mode the player is in charge
+        if (!g.searchDone && (g.phase == gdai::Phase::Play || g.phase == gdai::Phase::Idle ||
+                              g.phase == gdai::Phase::Failed)) return;
         this->runAction(CCSequence::create(
-            CCDelayTime::create(2.f),
+            CCDelayTime::create(g.searchDone ? 1.5f : 2.f),
             CCCallFunc::create(this, callfunc_selector(AIEndLevelLayer::autoReplay)),
             nullptr
         ));
     }
 
     void autoReplay() {
+        if (g.searchDone) {
+            g.searchDone = false;
+            g.phase = gdai::Phase::Play;  // until the script's first answer says otherwise
+            hideOverlay(PlayLayer::get());
+        }
         this->onReplay(nullptr);
     }
 };

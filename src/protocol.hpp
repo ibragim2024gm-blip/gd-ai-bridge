@@ -7,8 +7,18 @@
 
 namespace gdai {
     constexpr std::uint16_t PORT = 47635;
-    constexpr std::uint8_t VERSION = 0xA1;
-    constexpr std::size_t REPLY_SIZE = 7;  // u8 version, u8 jump, u8 ticks, f32 speed
+    constexpr std::uint8_t VERSION = 0xA2;
+    // u8 version, u8 jump, u8 ticks, f32 speed, u8 phase, f32 progress
+    constexpr std::size_t REPLY_SIZE = 12;
+
+    // What the script is doing. Only Search shows the loading screen.
+    enum class Phase : std::uint8_t {
+        Normal = 0,  // AI drives, nothing shown (gd_ai.py)
+        Search = 1,  // AI drives, loading screen with progress bar
+        Play = 2,    // AI drives a finished path
+        Idle = 3,    // hands off, the player plays
+        Failed = 4   // no path found
+    };
 
     enum class Msg : std::uint8_t { State = 1, Death = 2, Complete = 3, Level = 4 };
 
@@ -28,6 +38,8 @@ namespace gdai {
         bool jump;
         std::uint8_t ticks;
         float speed;
+        Phase phase;
+        float progress;  // percent, 0-100
     };
 
     class Packet {
@@ -90,6 +102,9 @@ namespace gdai {
         out.jump = raw[1] != 0;
         out.ticks = raw[2];
         std::memcpy(&out.speed, raw + 3, 4);
+        if (raw[7] > static_cast<std::uint8_t>(Phase::Failed)) return false;
+        out.phase = static_cast<Phase>(raw[7]);
+        std::memcpy(&out.progress, raw + 8, 4);
         return true;
     }
 }
