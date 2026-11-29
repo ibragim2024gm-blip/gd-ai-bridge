@@ -17,6 +17,8 @@ jobs:
           target: Win64
           # last game definitions from before 2.209
           bindings-ref: 1605f500d053f8de122bf5c7dc6d17c24866e02e
+          # build the code generator that matches those definitions
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
 
       - uses: actions/upload-artifact@v4
         with:
