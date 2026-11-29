@@ -1,7 +1,6 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EndLevelLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/GJGameLevel.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 
 #include <algorithm>
@@ -29,7 +28,6 @@ namespace {
         bool injecting = false;  // true while we call handleButton ourselves
         bool driving = false;    // AI controls the current attempt
         bool ended = false;      // death / completion already reported
-        bool aiTouched = false;  // don't save progress for this attempt
     } g;
 
     void applySpeed(float speed) {
@@ -126,7 +124,7 @@ namespace {
 
     // One AI decision: send the state, wait for the answer, press or release.
     // The game waits for the reply, so timing is identical no matter how fast the PC is.
-    void step(PlayLayer* play) {
+    void aiStep(PlayLayer* play) {
         auto player = play->m_player1;
         if (!g.server.connected() || !player) return;
         if (g.ended || play->m_hasCompletedLevel || player->m_isDead) return;
@@ -174,7 +172,6 @@ namespace {
         g.nextTick = tick + std::clamp<int>(reply.ticks, 1, 60);
         applySpeed(std::clamp(reply.speed, 0.1f, 10.f));
         g.driving = true;
-        g.aiTouched = true;
         setJump(play, reply.jump);
     }
 
@@ -192,7 +189,7 @@ class $modify(AIGameLayer, GJBaseGameLayer) {
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         if (isHalfTick) return;
         auto play = PlayLayer::get();
-        if (play && static_cast<GJBaseGameLayer*>(play) == this) step(play);
+        if (play && static_cast<GJBaseGameLayer*>(play) == this) aiStep(play);
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
@@ -230,7 +227,6 @@ class $modify(AIPlayLayer, PlayLayer) {
         g.attempt++;
         g.nextTick = 0;
         g.ended = false;
-        g.aiTouched = false;
         g.cacheValid = false;
         setJump(this, false);
     }
@@ -254,10 +250,7 @@ class $modify(AIPlayLayer, PlayLayer) {
     }
 
     void levelComplete() {
-        bool wasTestMode = m_isTestMode;
-        if (g.aiTouched) m_isTestMode = true;  // don't count AI completions
         PlayLayer::levelComplete();
-        m_isTestMode = wasTestMode;
 
         if (g.ended) return;
         g.ended = true;
@@ -265,23 +258,11 @@ class $modify(AIPlayLayer, PlayLayer) {
         report(gdai::Msg::Complete, g.attempt, m_player1 ? m_player1->getPositionX() : 0.f, 100.f);
     }
 
-    void showNewBest(bool newReward, int orbs, int diamonds, bool demonKey, bool noRetry, bool noTitle) {
-        if (g.aiTouched) return;
-        PlayLayer::showNewBest(newReward, orbs, diamonds, demonKey, noRetry, noTitle);
-    }
-
     void onQuit() {
         if (g.server.connected()) disconnect(this);
         g.objects.clear();
         g.cacheValid = false;
         PlayLayer::onQuit();
-    }
-};
-
-class $modify(GJGameLevel) {
-    void savePercentage(int percent, bool isPracticeMode, int clicks, int attempts, bool isChkValid) {
-        if (g.aiTouched && PlayLayer::get()) return;
-        GJGameLevel::savePercentage(percent, isPracticeMode, clicks, attempts, isChkValid);
     }
 };
 
